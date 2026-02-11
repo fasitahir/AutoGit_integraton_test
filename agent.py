@@ -158,6 +158,7 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
             print("AI Agent: Processing your request...\n")
 
         final_response = ""
+        pdf_path: str | None = None
 
         try:
             # Add system message and user message
@@ -209,6 +210,9 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
                         # Execute the tool
                         result = self.tools_dict[tool_name].invoke(tool_args)
 
+                        if isinstance(result, dict):
+                            pdf_path = result.get("pdf_path") or pdf_path
+
                         if verbose:
                             if isinstance(result, dict):
                                 msg = result.get("message", result.get("output", str(result)))
@@ -242,5 +246,9 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
 
         if verbose:
             print("Done.\n")
+
+        if pdf_path and pdf_path not in final_response:
+            suffix = f"\n\nPDF generated at: {pdf_path}"
+            final_response = (final_response or "Documentation generated.") + suffix
 
         return final_response or "No response generated."
