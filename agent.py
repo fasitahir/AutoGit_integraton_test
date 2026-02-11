@@ -143,11 +143,22 @@ WHEN NOT TO USE TOOLS:
 
 CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a tool, don't claim it succeeded."""
 
-    def run(self, user_command: str):
-        """Main method to process commands using Groq native tool calling"""
-        print(f"\n💻 User: {user_command}\n")
-        print("🤖 AI Agent: Processing your request...\n")
-        
+    def run(self, user_command: str) -> str:
+        """Process a command with console output (CLI-style)."""
+        return self._run(user_command, verbose=True)
+
+    def process_message(self, user_command: str) -> str:
+        """Process a command and return a response string for API usage."""
+        return self._run(user_command, verbose=False)
+
+    def _run(self, user_command: str, verbose: bool) -> str:
+        """Main method to process commands using Groq native tool calling."""
+        if verbose:
+            print(f"\nUser: {user_command}\n")
+            print("AI Agent: Processing your request...\n")
+
+        final_response = ""
+
         try:
             # Add system message and user message
             messages = [
@@ -155,56 +166,56 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
                 *self.chat_history,
                 HumanMessage(content=user_command)
             ]
-            
+
             max_iterations = 8
             iteration = 0
-            tool_call_tracker = {}  # Track which tools have been called
-            
+            tool_call_tracker = {}
+
             while iteration < max_iterations:
                 iteration += 1
-                
+
                 # Get response from LLM
                 response = self.llm.invoke(messages)
                 messages.append(response)
-                
+
                 # Check if there are tool calls
                 if not response.tool_calls:
-                    # No more tool calls, print final response
                     if response.content:
-                        print(f"\n✅ {response.content}\n")
+                        final_response = response.content
+                        if verbose:
+                            print(f"\n{response.content}\n")
                     break
-                
+
                 # Execute all tool calls
                 for tool_call in response.tool_calls:
                     tool_name = tool_call["name"]
                     tool_args = tool_call.get("args", {})
-                    
+
                     # Prevent duplicate calls to generate_version_documentation
                     if tool_name == "generate_version_documentation":
                         if tool_name in tool_call_tracker:
-                            # Silently skip duplicate - don't show message to user
                             tool_message = ToolMessage(
                                 content="Documentation already generated.",
                                 tool_call_id=tool_call["id"]
                             )
                             messages.append(tool_message)
                             continue
-                        else:
-                            tool_call_tracker[tool_name] = True
-                    
-                    print(f"🔧 Calling: {tool_name}")
-                    
+                        tool_call_tracker[tool_name] = True
+
+                    if verbose:
+                        print(f"Calling: {tool_name}")
+
                     if tool_name in self.tools_dict:
                         # Execute the tool
                         result = self.tools_dict[tool_name].invoke(tool_args)
-                        
-                        # Display result
-                        if isinstance(result, dict):
-                            msg = result.get('message', result.get('output', str(result)))
-                            print(f"{msg}\n")
-                        else:
-                            print(f"{result}\n")
-                        
+
+                        if verbose:
+                            if isinstance(result, dict):
+                                msg = result.get("message", result.get("output", str(result)))
+                                print(f"{msg}\n")
+                            else:
+                                print(f"{result}\n")
+
                         # Add tool response to messages
                         tool_message = ToolMessage(
                             content=str(result),
@@ -212,18 +223,24 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
                         )
                         messages.append(tool_message)
                     else:
-                        error_msg = f"❌ Tool {tool_name} not found"
-                        print(f"{error_msg}\n")
+                        error_msg = f"Tool {tool_name} not found"
+                        if verbose:
+                            print(f"{error_msg}\n")
                         tool_message = ToolMessage(
                             content=error_msg,
                             tool_call_id=tool_call["id"]
                         )
                         messages.append(tool_message)
-            
+
             # Save chat history (excluding system message)
             self.chat_history = messages[1:]
-                
+
         except Exception as e:
-            print(f"\n❌ Error: {str(e)}\n")
-        
-        print("✨ Done!\n")
+            final_response = f"Error: {str(e)}"
+            if verbose:
+                print(f"\n{final_response}\n")
+
+        if verbose:
+            print("Done.\n")
+
+        return final_response or "No response generated."
