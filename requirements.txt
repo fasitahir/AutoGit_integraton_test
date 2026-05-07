@@ -5,3 +5,5 @@ python-dotenv
 reportlab
 fastapi
 uvicorn
+motor
+PyJWT

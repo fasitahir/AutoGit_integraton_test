@@ -36,7 +36,6 @@ class AIGitAgent:
         
         # Bind tools using Groq's native tool calling
         self.llm = base_llm.bind_tools(self.tools)
-        self.chat_history = []
         
     def _load_tools(self) -> list:
         """Load all available LangChain tools"""
@@ -147,11 +146,11 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
         """Process a command with console output (CLI-style)."""
         return self._run(user_command, verbose=True)
 
-    def process_message(self, user_command: str) -> str:
+    def process_message(self, user_command: str, conversation_history: list[dict] | None = None) -> str:
         """Process a command and return a response string for API usage."""
-        return self._run(user_command, verbose=False)
+        return self._run(user_command, verbose=False, conversation_history=conversation_history)
 
-    def _run(self, user_command: str, verbose: bool) -> str:
+    def _run(self, user_command: str, verbose: bool, conversation_history: list[dict] | None = None) -> str:
         """Main method to process commands using Groq native tool calling."""
         if verbose:
             print(f"\nUser: {user_command}\n")
@@ -161,10 +160,11 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
         pdf_path: str | None = None
 
         try:
+            history = conversation_history or []
             # Add system message and user message
             messages = [
                 {"role": "system", "content": self._get_system_message()},
-                *self.chat_history,
+                *history,
                 HumanMessage(content=user_command)
             ]
 
@@ -235,9 +235,6 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
                             tool_call_id=tool_call["id"]
                         )
                         messages.append(tool_message)
-
-            # Save chat history (excluding system message)
-            self.chat_history = messages[1:]
 
         except Exception as e:
             final_response = f"Error: {str(e)}"
