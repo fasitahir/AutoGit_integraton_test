@@ -1,9 +1,7 @@
 import asyncio
-import json
 import subprocess
 import os
 import re
-import secrets
 from dotenv import load_dotenv
 from langchain_core.tools import tool
 from langchain_groq import ChatGroq
@@ -20,10 +18,6 @@ IGNORE_PATTERNS = [
     'node_modules', '.git/', 'package-lock.json', 'yarn.lock', '.DS_Store',
     '.lock', 'dist/', 'build/', '.egg-info',
 ]
-
-COMMIT_REVIEW_RESPONSE_PREFIX = "__AUTOGIT_COMMIT_REVIEW__:"
-
-_PENDING_COMMIT_REVIEWS: dict[str, dict[str, str]] = {}
 
 
 # ── helpers ────────────────────────────────────────────────────────────────────
@@ -95,107 +89,6 @@ def _make_llm(max_tokens: int = 200) -> ChatGroq:
         temperature=0.1,
         max_tokens=max_tokens,
     )
-
-
-def _build_commit_review_payload(review_id: str, generated_message: str) -> dict:
-    review = _PENDING_COMMIT_REVIEWS.get(review_id, {})
-    return {
-        "status": "review",
-        "message": "Review the generated commit message before committing.",
-        "review_id": review_id,
-        "generated_message": generated_message,
-        "can_regenerate": True,
-        "can_accept": True,
-        "can_cancel": True,
-        "raw_diff_stats": {
-            "additions": int(review.get("additions", 0)),
-            "deletions": int(review.get("deletions", 0)),
-            "files": int(review.get("files", 0)),
-        },
-    }
-
-
-def _store_commit_review(raw_diff: str, file_chunks: list, generated_message: str) -> dict:
-    review_id = secrets.token_urlsafe(12)
-    _PENDING_COMMIT_REVIEWS[review_id] = {
-        "raw_diff": raw_diff,
-        "additions": str(sum(f['additions'] for f in file_chunks)),
-        "deletions": str(sum(f['deletions'] for f in file_chunks)),
-        "files": str(len(file_chunks)),
-        "generated_message": generated_message,
-    }
-    return _build_commit_review_payload(review_id, generated_message)
-
-
-def _serialize_commit_review(review: dict) -> str:
-    return COMMIT_REVIEW_RESPONSE_PREFIX + json.dumps(review, ensure_ascii=False)
-
-
-def regenerate_commit_review(review_id: str) -> dict:
-    review = _PENDING_COMMIT_REVIEWS.get(review_id)
-    if review is None:
-        return {
-            "status": "error",
-            "message": "❌ Commit review expired or was not found.",
-        }
-
-    raw_diff = review.get("raw_diff", "")
-    if not raw_diff:
-        return {
-            "status": "error",
-            "message": "❌ Commit review no longer has diff context.",
-        }
-
-    file_chunks = _split_diff_by_file(raw_diff)
-    if not file_chunks:
-        return {
-            "status": "error",
-            "message": "❌ No changes detected for regeneration.",
-        }
-
-    print("\n🔄 Regenerating commit message for UI review...\n")
-    generated_message = _generate_commit_message(raw_diff)
-    review["generated_message"] = generated_message
-    return _build_commit_review_payload(review_id, generated_message)
-
-
-def finalize_commit_review(review_id: str, message: str | None = None) -> dict:
-    review = _PENDING_COMMIT_REVIEWS.get(review_id)
-    if review is None:
-        return {
-            "status": "error",
-            "message": "❌ Commit review expired or was not found.",
-        }
-
-    commit_message = (message or review.get("generated_message") or "").strip()
-    if not commit_message:
-        return {
-            "status": "error",
-            "message": "❌ Commit message cannot be empty.",
-        }
-
-    result = subprocess.run(
-        ['git', 'commit', '-m', commit_message],
-        capture_output=True, text=True, encoding='utf-8', errors='ignore'
-    )
-
-    if result.returncode == 0:
-        _PENDING_COMMIT_REVIEWS.pop(review_id, None)
-        return {"status": "success", "message": f"✅ Committed: {commit_message}"}
-
-    error_msg = result.stderr.strip() or result.stdout.strip() or "Commit failed"
-    hint = ""
-    if "nothing to commit" in error_msg.lower():
-        hint = "\n💡 Stage files first: git add <files>"
-    elif "please tell me who you are" in error_msg.lower():
-        hint = "\n💡 Run: git config --global user.name/email"
-
-    return {"status": "error", "message": f"❌ {error_msg}{hint}"}
-
-
-def cancel_commit_review(review_id: str) -> dict:
-    _PENDING_COMMIT_REVIEWS.pop(review_id, None)
-    return {"status": "cancelled", "message": "🚫 Commit review cancelled."}
 
 
 # ── parallel chunk agents ──────────────────────────────────────────────────────
@@ -471,7 +364,8 @@ def _generate_commit_message(git_diff_output: str) -> str:
 @tool
 def git_commit(message: str = "auto") -> dict:
     """Create a git commit. If message is 'auto', uses parallel LLM agents to
-    generate a meaningful commit message and returns a review payload for the UI.
+    generate a meaningful commit message, then asks the user to confirm, edit,
+    regenerate, or cancel before actually committing.
 
     Args:
         message: Commit message, or 'auto' to generate one automatically.
@@ -501,10 +395,25 @@ def git_commit(message: str = "auto") -> dict:
                 }
 
             print(f"🔍 Analysing {len(raw_diff):,} characters of git diff...\n")
-            file_chunks = _split_diff_by_file(raw_diff)
-            generated = _generate_commit_message(raw_diff)
-            print(f"\n✅ Generated for review: {generated}")
-            return _store_commit_review(raw_diff, file_chunks, generated)
+
+            # ── generation + confirmation loop ──────────────────────────────
+            # Allows user to regenerate as many times as they want
+            while True:
+                generated = _generate_commit_message(raw_diff)
+                print(f"\n✅ Generated: {generated}")
+
+                try:
+                    message = _confirm_commit_message(generated)
+                except _RegenerateSignal:
+                    print("\n🔄 Regenerating commit message...\n")
+                    continue  # re-run the whole generation pipeline
+
+                # User cancelled
+                if message is None:
+                    return {"status": "cancelled", "message": "🚫 Commit cancelled by user."}
+
+                # User accepted or edited — break out of the loop
+                break
 
         except Exception as e:
             return {"status": "error", "message": f"❌ Error during diff analysis: {e}"}
