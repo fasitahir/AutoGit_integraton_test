@@ -4,17 +4,18 @@ from langchain_core.tools import tool
 
 
 @tool
-def git_add(files: str = ".") -> dict:
-    """Stage files for commit.
-    
-    Args:
-        files: Files to stage for commit. Defaults to "." (all files).
+def git_add() -> dict:
+    """Stage all repository changes for commit.
     
     Returns:
         Dictionary with status and message about the staging operation.
     """
-    result = subprocess.run(['git', 'add', files], capture_output=True, text=True)
-    return {"status": "success", "message": f"✅ Files staged: {files}"}
+    result = subprocess.run(['git', 'add', '-A'], capture_output=True, text=True)
+    if result.returncode != 0:
+        error_msg = result.stderr.strip() or result.stdout.strip() or "git add failed"
+        return {"status": "error", "message": f"❌ {error_msg}"}
+
+    return {"status": "success", "message": "✅ All changes staged"}
 
 
 @tool

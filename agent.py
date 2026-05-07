@@ -1,4 +1,5 @@
 """AI Git Agent - LangChain Agent with Groq Native Tool Calling"""
+import json
 from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_groq import ChatGroq
 from tools import (
@@ -18,6 +19,7 @@ from tools import (
     validate_git_repository,
     git_reinitialize
 )
+from tools.commit_tool import COMMIT_REVIEW_RESPONSE_PREFIX
 
 
 class AIGitAgent:
@@ -98,7 +100,7 @@ WHEN TO USE TOOLS:
    
 4. Commit ONLY:
    • "commit" / "save changes" / "commit with message X" → 
-     a) Call git_add to stage files
+    a) Call git_add to stage all changes
      b) Call git_commit with the message
      c) Report actual results
      DO NOT PUSH unless explicitly asked!
@@ -109,7 +111,7 @@ WHEN TO USE TOOLS:
      b) If validation fails or shows parent repo, stop and inform user
      c) If user wants to reinitialize, call git_reinitialize
      d) Check git_status
-     e) Call git_add to stage changes
+    e) Call git_add to stage all changes
      f) Call generate_version_documentation to create detailed PDF documentation
      g) Call git_commit with a commit message
      h) Call git_push
@@ -210,6 +212,12 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
                         # Execute the tool
                         result = self.tools_dict[tool_name].invoke(tool_args)
 
+                        if isinstance(result, dict) and result.get("status") == "review":
+                            final_response = COMMIT_REVIEW_RESPONSE_PREFIX + json.dumps(result, ensure_ascii=False)
+                            if verbose:
+                                print(f"{result.get('message', 'Commit review ready for the UI.')}")
+                            break
+
                         if isinstance(result, dict):
                             pdf_path = result.get("pdf_path") or pdf_path
 
@@ -235,6 +243,9 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
                             tool_call_id=tool_call["id"]
                         )
                         messages.append(tool_message)
+
+                if final_response.startswith(COMMIT_REVIEW_RESPONSE_PREFIX):
+                    break
 
         except Exception as e:
             final_response = f"Error: {str(e)}"

@@ -1,538 +1,528 @@
+import asyncio
+import json
 import subprocess
 import os
 import re
+import secrets
 from dotenv import load_dotenv
 from langchain_core.tools import tool
 from langchain_groq import ChatGroq
 
-# Load environment variables
 load_dotenv()
 
-# Token limits for safety
-MAX_TOKENS_PER_CHUNK = 2000  # Characters per chunk (roughly 500 tokens)
-MAX_TOTAL_CONTEXT = 6000     # Max total context to send to LLM
+# ── constants ──────────────────────────────────────────────────────────────────
+MAX_RAW_LINES_PER_CHUNK = 120   # split large files into sub-chunks at this size
+MAX_CHUNK_CONTEXT       = 3000  # chars fed to each chunk agent
+MAX_FINAL_CONTEXT       = 6000  # chars fed to the final commit agent
+
+IGNORE_PATTERNS = [
+    '__pycache__', '.pyc', '.pyo', '.pyd', '.so', '.dll', '.class', '.o',
+    'node_modules', '.git/', 'package-lock.json', 'yarn.lock', '.DS_Store',
+    '.lock', 'dist/', 'build/', '.egg-info',
+]
+
+COMMIT_REVIEW_RESPONSE_PREFIX = "__AUTOGIT_COMMIT_REVIEW__:"
+
+_PENDING_COMMIT_REVIEWS: dict[str, dict[str, str]] = {}
 
 
-def _should_ignore_file(filepath: str) -> bool:
-    """Check if file should be ignored for commit message generation."""
-    ignore_patterns = [
-        'pycache', '.pyc', '.pyo', '.pyd', '.so', '.dll', '.class', '.o',
-        'node_modules', '.git/', 'package-lock.json', 'yarn.lock', '.DS_Store',
-        '.lock', 'dist/', 'build/', '_pycache_', '.egg-info'
-    ]
-    return any(pattern in filepath for pattern in ignore_patterns)
+# ── helpers ────────────────────────────────────────────────────────────────────
 
-
-def _extract_function_class_names(code_line: str) -> str:
-    """Extract function or class names from code for better context."""
-    # Python function/class
-    if 'def ' in code_line:
-        match = re.search(r'def\s+(\w+)', code_line)
-        if match:
-            return f"function '{match.group(1)}'"
-    if 'class ' in code_line:
-        match = re.search(r'class\s+(\w+)', code_line)
-        if match:
-            return f"class '{match.group(1)}'"
-    
-    # JavaScript/TypeScript function
-    if 'function ' in code_line:
-        match = re.search(r'function\s+(\w+)', code_line)
-        if match:
-            return f"function '{match.group(1)}'"
-    if 'const ' in code_line and ('=>' in code_line or '= function' in code_line):
-        match = re.search(r'const\s+(\w+)', code_line)
-        if match:
-            return f"function '{match.group(1)}'"
-    
-    return None
-
-
-def _analyze_change_intent(snippets: list, adds: int, dels: int, filepath: str) -> str:
-    """Analyze what kind of change this represents based on code patterns."""
-    snippet_text = ' '.join(snippets).lower()
-    filename = os.path.basename(filepath).lower()
-    
-    # Check for specific patterns
-    if adds > 0 and dels == 0:
-        if adds > 20:
-            return "NEW FILE"
-        return "new additions"
-    
-    if dels > 0 and adds == 0:
-        return "deletions"
-    
-    # Analyze content
-    if 'import' in snippet_text or 'require' in snippet_text:
-        return "dependency changes"
-    
-    if 'def ' in snippet_text or 'function ' in snippet_text or 'class ' in snippet_text:
-        if adds > dels * 2:
-            return "added functions/classes"
-        elif dels > adds * 2:
-            return "removed functions"
-        else:
-            return "refactored functions"
-    
-    if 'test' in filename or 'spec' in filename:
-        return "test updates"
-    
-    if 'readme' in filename or '.md' in filename:
-        return "documentation"
-    
-    if any(word in snippet_text for word in ['fix', 'bug', 'error', 'issue']):
-        return "bug fix"
-    
-    if 'return' in snippet_text or 'if ' in snippet_text:
-        return "logic changes"
-    
-    # Default based on ratio
-    if adds > dels * 2:
-        return "major additions"
-    elif dels > adds * 2:
-        return "major deletions"
-    else:
-        return "modifications"
-
-
-def _parse_git_diff_summary(diff_output: str) -> dict:
-    """Parse git diff with intelligent extraction."""
-    files_changed = []
-    current_file = None
-    additions = 0
-    deletions = 0
-    added_snippets = []
-    removed_snippets = []
-    
-    lines = diff_output.split('\n')
-    
-    for line in lines:
-        if line.startswith('diff --git'):
-            # Save previous file
-            if current_file and not _should_ignore_file(current_file):
-                change_intent = _analyze_change_intent(
-                    added_snippets + removed_snippets, 
-                    additions, 
-                    deletions,
-                    current_file
-                )
-                
-                files_changed.append({
-                    'file': current_file,
-                    'basename': os.path.basename(current_file),
-                    'additions': additions,
-                    'deletions': deletions,
-                    'total_changes': additions + deletions,
-                    'added_snippets': added_snippets[:6],
-                    'removed_snippets': removed_snippets[:3],
-                    'change_intent': change_intent,
-                    'file_type': _get_file_type(current_file)
-                })
-            
-            # New file
-            match = re.search(r'b/(.+)$', line)
-            if match:
-                current_file = match.group(1)
-                additions = 0
-                deletions = 0
-                added_snippets = []
-                removed_snippets = []
-        
-        elif current_file and not _should_ignore_file(current_file):
-            # Added lines
-            if line.startswith('+') and not line.startswith('+++'):
-                additions += 1
-                stripped = line[1:].strip()
-                
-                if stripped and len(stripped) > 5 and not stripped.startswith('#'):
-                    # Extract function/class names
-                    func_class_name = _extract_function_class_names(stripped)
-                    if func_class_name:
-                        added_snippets.append(f"➕ {func_class_name}")
-                    elif any(kw in stripped for kw in ['import ', 'from ', 'require']):
-                        # Track imports briefly
-                        match = re.search(r'import\s+(\w+)|from\s+([\w.]+)', stripped)
-                        if match:
-                            module = match.group(1) or match.group(2)
-                            added_snippets.append(f"Import {module}")
-                    elif len(stripped) < 80 and any(kw in stripped for kw in ['=', 'return ', 'if ', 'else', 'raise ', 'throw ']):
-                        added_snippets.append(stripped[:70])
-            
-            # Removed lines
-            elif line.startswith('-') and not line.startswith('---'):
-                deletions += 1
-                stripped = line[1:].strip()
-                
-                if stripped and len(stripped) > 5:
-                    func_class_name = _extract_function_class_names(stripped)
-                    if func_class_name:
-                        removed_snippets.append(f"➖ {func_class_name}")
-    
-    # Save last file
-    if current_file and not _should_ignore_file(current_file):
-        change_intent = _analyze_change_intent(
-            added_snippets + removed_snippets, 
-            additions, 
-            deletions,
-            current_file
-        )
-        
-        files_changed.append({
-            'file': current_file,
-            'basename': os.path.basename(current_file),
-            'additions': additions,
-            'deletions': deletions,
-            'total_changes': additions + deletions,
-            'added_snippets': added_snippets[:6],
-            'removed_snippets': removed_snippets[:3],
-            'change_intent': change_intent,
-            'file_type': _get_file_type(current_file)
-        })
-    
-    return {
-        'total_files': len(files_changed),
-        'files': files_changed,
-        'total_additions': sum(f['additions'] for f in files_changed),
-        'total_deletions': sum(f['deletions'] for f in files_changed)
-    }
+def _should_ignore(filepath: str) -> bool:
+    return any(p in filepath for p in IGNORE_PATTERNS)
 
 
 def _get_file_type(filepath: str) -> str:
-    """Determine file type/category."""
-    filepath_lower = filepath.lower()
-    
-    if '.py' in filepath_lower:
-        return 'python'
-    elif any(ext in filepath_lower for ext in ['.js', '.jsx', '.ts', '.tsx']):
-        return 'javascript'
-    elif '.java' in filepath_lower:
-        return 'java'
-    elif any(ext in filepath_lower for ext in ['.md', '.txt', '.rst']):
-        return 'docs'
-    elif any(ext in filepath_lower for ext in ['.json', '.yaml', '.yml', '.toml', '.ini']):
-        return 'config'
-    elif any(ext in filepath_lower for ext in ['.html', '.css', '.scss', '.sass']):
-        return 'frontend'
-    elif 'test' in filepath_lower or 'spec' in filepath_lower:
-        return 'test'
-    else:
-        return 'other'
+    fp = filepath.lower()
+    if '.py'   in fp: return 'python'
+    if any(e in fp for e in ['.js', '.jsx', '.ts', '.tsx']): return 'javascript'
+    if '.java' in fp: return 'java'
+    if any(e in fp for e in ['.md', '.txt', '.rst']):        return 'docs'
+    if any(e in fp for e in ['.json', '.yaml', '.yml', '.toml', '.ini']): return 'config'
+    if any(e in fp for e in ['.html', '.css', '.scss']):     return 'frontend'
+    if 'test' in fp or 'spec' in fp:                         return 'test'
+    return 'other'
 
 
-def _prioritize_files(files: list) -> dict:
-    """Categorize files by importance for intelligent processing."""
-    critical = []    # >100 changes
-    important = []   # 20-100 changes
-    moderate = []    # 5-20 changes
-    minor = []       # <5 changes
-    
-    for file_info in files:
-        total = file_info['total_changes']
-        if total > 100:
-            critical.append(file_info)
-        elif total >= 20:
-            important.append(file_info)
-        elif total >= 5:
-            moderate.append(file_info)
-        else:
-            minor.append(file_info)
-    
+def _split_diff_by_file(diff_output: str) -> list:
+    """
+    Split raw git diff output into one dict per file.
+    Each dict has: filepath, basename, file_type, additions, deletions, raw_lines (list).
+    Ignored files are skipped entirely.
+    """
+    chunks = []
+    current = None
+
+    for line in diff_output.splitlines():
+        if line.startswith('diff --git'):
+            if current and not _should_ignore(current['filepath']):
+                chunks.append(current)
+            m = re.search(r'b/(.+)$', line)
+            filepath = m.group(1) if m else 'unknown'
+            current = {
+                'filepath':  filepath,
+                'basename':  os.path.basename(filepath),
+                'file_type': _get_file_type(filepath),
+                'additions': 0,
+                'deletions': 0,
+                'raw_lines': [],
+            }
+        elif current and not _should_ignore(current['filepath']):
+            if line.startswith('+') and not line.startswith('+++'):
+                current['additions'] += 1
+            elif line.startswith('-') and not line.startswith('---'):
+                current['deletions'] += 1
+            if (line.startswith('+') and not line.startswith('+++')) or \
+               (line.startswith('-') and not line.startswith('---')) or \
+               line.startswith('@@'):
+                current['raw_lines'].append(line)
+
+    if current and not _should_ignore(current['filepath']):
+        chunks.append(current)
+
+    return chunks
+
+
+def _sub_chunk(raw_lines: list, max_lines: int) -> list:
+    """Split a file's diff lines into sub-chunks when the file is very large."""
+    return [raw_lines[i:i + max_lines] for i in range(0, len(raw_lines), max_lines)]
+
+
+def _make_llm(max_tokens: int = 200) -> ChatGroq:
+    return ChatGroq(
+        model="llama-3.1-8b-instant",
+        api_key=os.getenv("GROQ_API_KEY"),
+        temperature=0.1,
+        max_tokens=max_tokens,
+    )
+
+
+def _build_commit_review_payload(review_id: str, generated_message: str) -> dict:
+    review = _PENDING_COMMIT_REVIEWS.get(review_id, {})
     return {
-        'critical': critical,
-        'important': important,
-        'moderate': moderate,
-        'minor': minor
+        "status": "review",
+        "message": "Review the generated commit message before committing.",
+        "review_id": review_id,
+        "generated_message": generated_message,
+        "can_regenerate": True,
+        "can_accept": True,
+        "can_cancel": True,
+        "raw_diff_stats": {
+            "additions": int(review.get("additions", 0)),
+            "deletions": int(review.get("deletions", 0)),
+            "files": int(review.get("files", 0)),
+        },
     }
 
 
-def _create_file_summary(file_info: dict, detail_level: str = 'full') -> str:
-    """Create summary for a single file with variable detail level."""
-    basename = file_info['basename']
-    intent = file_info['change_intent']
-    adds = file_info['additions']
-    dels = file_info['deletions']
-    
-    if detail_level == 'minimal':
-        # Just filename and stats
-        return f"• {basename}: {intent} (+{adds}/-{dels})"
-    
-    parts = [f"• {basename}: {intent} (+{adds}/-{dels})"]
-    
-    if detail_level == 'full':
-        # Include snippets
-        added = file_info.get('added_snippets', [])
-        removed = file_info.get('removed_snippets', [])
-        
-        if added:
-            parts.append("  Changes:")
-            for snippet in added[:3]:  # Max 3 snippets
-                parts.append(f"    {snippet}")
-        
-        if removed and detail_level == 'full':
-            for snippet in removed[:1]:  # Max 1 removed snippet
-                parts.append(f"    {snippet}")
-    
-    return '\n'.join(parts)
+def _store_commit_review(raw_diff: str, file_chunks: list, generated_message: str) -> dict:
+    review_id = secrets.token_urlsafe(12)
+    _PENDING_COMMIT_REVIEWS[review_id] = {
+        "raw_diff": raw_diff,
+        "additions": str(sum(f['additions'] for f in file_chunks)),
+        "deletions": str(sum(f['deletions'] for f in file_chunks)),
+        "files": str(len(file_chunks)),
+        "generated_message": generated_message,
+    }
+    return _build_commit_review_payload(review_id, generated_message)
 
 
-def _create_chunked_summary(diff_summary: dict) -> str:
-    """Create intelligent summary that respects token limits."""
-    prioritized = _prioritize_files(diff_summary['files'])
-    
-    summary_parts = []
-    current_size = 0
-    
-    # Header (always include)
-    header = f"📊 CHANGES: {diff_summary['total_files']} files | +{diff_summary['total_additions']} -{diff_summary['total_deletions']} lines\n"
-    summary_parts.append(header)
-    current_size += len(header)
-    
-    # Process critical files first (full detail)
-    if prioritized['critical']:
-        summary_parts.append("\n🔥 CRITICAL CHANGES (>30 lines):")
-        for file_info in prioritized['critical']:
-            file_summary = _create_file_summary(file_info, 'full')
-            if current_size + len(file_summary) < MAX_TOTAL_CONTEXT:
-                summary_parts.append(file_summary)
-                current_size += len(file_summary)
-            else:
-                # Token limit reached, use minimal
-                file_summary = _create_file_summary(file_info, 'minimal')
-                summary_parts.append(file_summary)
-                current_size += len(file_summary)
-    
-    # Important files (medium detail)
-    if prioritized['important']:
-        summary_parts.append("\n📌 IMPORTANT CHANGES (20-100 lines):")
-        for file_info in prioritized['important'][:10]:  # Max 10 important files
-            detail = 'full' if current_size < MAX_TOTAL_CONTEXT * 0.6 else 'minimal'
-            file_summary = _create_file_summary(file_info, detail)
-            if current_size + len(file_summary) < MAX_TOTAL_CONTEXT:
-                summary_parts.append(file_summary)
-                current_size += len(file_summary)
-    
-    # Moderate files (minimal detail)
-    if prioritized['moderate']:
-        summary_parts.append(f"\n📝 MODERATE CHANGES: {len(prioritized['moderate'])} files (5-20 lines each)")
-        for file_info in prioritized['moderate'][:5]:  # Show first 5
-            if current_size < MAX_TOTAL_CONTEXT * 0.8:
-                file_summary = _create_file_summary(file_info, 'minimal')
-                summary_parts.append(file_summary)
-                current_size += len(file_summary)
-    
-    # Minor files (just count)
-    if prioritized['minor']:
-        summary_parts.append(f"\n✨ MINOR CHANGES: {len(prioritized['minor'])} files (<5 lines each)")
-        # List just the names
-        if current_size < MAX_TOTAL_CONTEXT * 0.9:
-            names = [f['basename'] for f in prioritized['minor'][:10]]
-            summary_parts.append(f"  Files: {', '.join(names)}")
-    
-    result = '\n'.join(summary_parts)
-    
-    # Final safety check
-    if len(result) > MAX_TOTAL_CONTEXT:
-        result = result[:MAX_TOTAL_CONTEXT] + "\n\n⚠ [Summary truncated to fit context limit]"
-    
+def _serialize_commit_review(review: dict) -> str:
+    return COMMIT_REVIEW_RESPONSE_PREFIX + json.dumps(review, ensure_ascii=False)
+
+
+def regenerate_commit_review(review_id: str) -> dict:
+    review = _PENDING_COMMIT_REVIEWS.get(review_id)
+    if review is None:
+        return {
+            "status": "error",
+            "message": "❌ Commit review expired or was not found.",
+        }
+
+    raw_diff = review.get("raw_diff", "")
+    if not raw_diff:
+        return {
+            "status": "error",
+            "message": "❌ Commit review no longer has diff context.",
+        }
+
+    file_chunks = _split_diff_by_file(raw_diff)
+    if not file_chunks:
+        return {
+            "status": "error",
+            "message": "❌ No changes detected for regeneration.",
+        }
+
+    print("\n🔄 Regenerating commit message for UI review...\n")
+    generated_message = _generate_commit_message(raw_diff)
+    review["generated_message"] = generated_message
+    return _build_commit_review_payload(review_id, generated_message)
+
+
+def finalize_commit_review(review_id: str, message: str | None = None) -> dict:
+    review = _PENDING_COMMIT_REVIEWS.get(review_id)
+    if review is None:
+        return {
+            "status": "error",
+            "message": "❌ Commit review expired or was not found.",
+        }
+
+    commit_message = (message or review.get("generated_message") or "").strip()
+    if not commit_message:
+        return {
+            "status": "error",
+            "message": "❌ Commit message cannot be empty.",
+        }
+
+    result = subprocess.run(
+        ['git', 'commit', '-m', commit_message],
+        capture_output=True, text=True, encoding='utf-8', errors='ignore'
+    )
+
+    if result.returncode == 0:
+        _PENDING_COMMIT_REVIEWS.pop(review_id, None)
+        return {"status": "success", "message": f"✅ Committed: {commit_message}"}
+
+    error_msg = result.stderr.strip() or result.stdout.strip() or "Commit failed"
+    hint = ""
+    if "nothing to commit" in error_msg.lower():
+        hint = "\n💡 Stage files first: git add <files>"
+    elif "please tell me who you are" in error_msg.lower():
+        hint = "\n💡 Run: git config --global user.name/email"
+
+    return {"status": "error", "message": f"❌ {error_msg}{hint}"}
+
+
+def cancel_commit_review(review_id: str) -> dict:
+    _PENDING_COMMIT_REVIEWS.pop(review_id, None)
+    return {"status": "cancelled", "message": "🚫 Commit review cancelled."}
+
+
+# ── parallel chunk agents ──────────────────────────────────────────────────────
+
+async def _chunk_agent(file_chunk: dict, sub_lines: list, sub_idx: int, total_subs: int) -> str:
+    """
+    One async agent that summarises a single file (or sub-chunk of a large file).
+    Returns a plain-English sentence describing what changed and why it matters.
+    """
+    raw_text = '\n'.join(sub_lines)
+    if len(raw_text) > MAX_CHUNK_CONTEXT:
+        raw_text = raw_text[:MAX_CHUNK_CONTEXT] + '\n[truncated]'
+
+    sub_note = f" (part {sub_idx + 1}/{total_subs})" if total_subs > 1 else ""
+    prompt = f"""You are a code reviewer analysing a git diff chunk.
+
+FILE: {file_chunk['basename']}{sub_note}  |  type: {file_chunk['file_type']}  |  +{file_chunk['additions']} -{file_chunk['deletions']} lines
+
+RAW DIFF LINES:
+{raw_text}
+
+Describe WHAT changed and WHY it matters in 1-2 concise sentences.
+- Be specific: mention actual function names, variable names, or logic that changed.
+- Do NOT say "the diff shows" or "lines were added/removed" — describe the change itself.
+- Output ONLY the description. No preamble, no bullet points."""
+
+    loop = asyncio.get_event_loop()
+    llm  = _make_llm(max_tokens=120)
+
+    try:
+        response = await loop.run_in_executor(None, llm.invoke, prompt)
+        summary  = response.content.strip().splitlines()[0].strip()
+        return f"[{file_chunk['basename']}] {summary}"
+    except Exception as e:
+        return f"[{file_chunk['basename']}] +{file_chunk['additions']}/-{file_chunk['deletions']} lines changed ({file_chunk['file_type']})"
+
+
+async def _run_chunk_agents(file_chunks: list) -> list:
+    """
+    Launch one async task per file (or sub-chunk for large files).
+    All tasks run in parallel via asyncio.gather.
+    """
+    tasks = []
+
+    for fc in file_chunks:
+        sub_chunks = _sub_chunk(fc['raw_lines'], MAX_RAW_LINES_PER_CHUNK)
+        if not sub_chunks:
+            sub_chunks = [[]]
+        for idx, sub in enumerate(sub_chunks):
+            tasks.append(_chunk_agent(fc, sub, idx, len(sub_chunks)))
+
+    print(f"   ⚡ Launching {len(tasks)} parallel chunk agent(s)...")
+    summaries = await asyncio.gather(*tasks)
+    return list(summaries)
+
+
+# ── summary merger ─────────────────────────────────────────────────────────────
+
+def _merge_summaries(summaries: list, file_chunks: list) -> str:
+    """
+    Combine all chunk summaries into a single context string for the final agent.
+    Stays under MAX_FINAL_CONTEXT chars.
+    """
+    total_adds = sum(f['additions'] for f in file_chunks)
+    total_dels = sum(f['deletions'] for f in file_chunks)
+
+    header = (
+        f"TOTAL CHANGES: {len(file_chunks)} file(s) | +{total_adds} -{total_dels} lines\n\n"
+        f"PER-FILE SUMMARIES:\n"
+    )
+
+    body = '\n'.join(f"  • {s}" for s in summaries)
+    result = header + body
+
+    if len(result) > MAX_FINAL_CONTEXT:
+        result = result[:MAX_FINAL_CONTEXT] + '\n[truncated]'
+
     return result
 
 
-def _generate_commit_with_llm(structured_context: str, total_files: int) -> str:
-    """Generate commit message using LLM with the structured context."""
+# ── final commit agent ─────────────────────────────────────────────────────────
+
+def _final_commit_agent(merged_summary: str, total_files: int) -> str | None:
+    """
+    Read the merged summary of all chunk agents and produce one commit message.
+    """
+    print('\n📋 Merged summary sent to final agent:\n' + '─' * 60)
+    print(merged_summary)
+    print('─' * 60 + '\n')
+
+    prompt = f"""You are a Git commit message generator. Output ONLY the commit message — nothing else.
+
+CHANGE SUMMARY (produced by per-file analysis agents):
+{merged_summary}
+
+RULES:
+- Format: <type>(<scope>): <description>
+- Types: feat | fix | refactor | docs | style | test | chore | perf
+- Max 70 characters total, imperative mood
+- Identify the PRIMARY purpose that ties all changes together
+- Reference actual function/class/variable names when relevant
+- ONE LINE ONLY. No preamble. No explanation. No quotes. Just the raw commit message.
+
+Good examples:
+  refactor(commit_tool): replace priority bucketing with parallel chunk agents
+  feat(auth): add JWT refresh token with expiry validation
+  fix(parser): correct intent detection order for structural vs import changes
+
+Commit message:"""
+
+    llm = _make_llm(max_tokens=80)
+
     try:
-        llm = ChatGroq(
-            model="llama-3.3-70b-versatile",
-            api_key=os.getenv("GROQ_API_KEY"),
-            temperature=0.2,
-            max_tokens=100
-        )
-        
-        prompt = f"""You are a Git commit expert. Analyze ALL changes below and create commit message.
-
-{structured_context}
-
-CRITICAL RULES:
-1. READ EVERYTHING - understand the MAIN PURPOSE across all {total_files} files
-2. Identify the PRIMARY FEATURE/FIX that ties everything together
-3. Format: <type>(<scope>): <specific description>
-   Types: feat|fix|refactor|docs|style|test|chore|perf
-   Scope: main module/feature affected
-4. Be SPECIFIC - mention actual function/feature names when possible
-5. Max 70 characters, imperative mood
-6. ONE to TWO LINES ONLY - no explanations but intelligently concise
-
-Examples:
-✅ feat(git-tool): Add intelligent chunked diff processing
-✅ refactor(commit): Extract file prioritization and summarization
-✅ fix(parser): Resolve token limit issues in large diffs
-✅ feat(auth): Implement JWT authentication with refresh tokens
-
-❌ BAD (never do):
-- chore: update files
-- feat: improve code
-- refactor: enhance functionality
-
-Your commit message (one line):"""
-        
         response = llm.invoke(prompt)
-        
-        if response.content:
-            message = response.content.strip()
-            # Clean up
-            message = message.split('\n')[0].strip('"').strip("'").strip()
-            
-            # Validate quality
-            generic_words = ['enhance', 'improve', 'update files', 'modify code', 'change', 'update code']
-            is_generic = any(word in message.lower() for word in generic_words)
-            is_too_short = len(message) < 20
-            
-            if is_generic and is_too_short:
-                # Return None to trigger fallback
-                return None
-            
-            return message
-        
-        return None
-        
+        if not response.content:
+            return None
+
+        lines   = [l.strip().strip('"').strip("'") for l in response.content.strip().splitlines() if l.strip()]
+        message = lines[-1] if lines else ""
+
+        # Reject preamble leakage
+        preamble_signs = ['based on', 'here is', "here's", 'the commit', 'possible commit', 'i would', 'according to']
+        if any(s in message.lower() for s in preamble_signs):
+            return None
+
+        # Reject vague / too short
+        vague = ['update files', 'modify code', 'change code', 'update code', 'various changes']
+        if any(w in message.lower() for w in vague) or len(message) < 20:
+            return None
+
+        return message
+
     except Exception as e:
-        print(f"⚠ LLM error: {str(e)}")
+        print(f"⚠ Final agent error: {e}")
         return None
 
 
-def _create_fallback_message(diff_summary: dict) -> str:
-    """Create a reasonable fallback commit message."""
-    files = diff_summary['files']
-    total_files = diff_summary['total_files']
-    
-    if total_files == 1:
-        file_info = files[0]
-        intent = file_info['change_intent']
-        basename = file_info['basename'].replace('.py', '').replace('.js', '')
-        return f"refactor({basename}): {intent}"
-    
-    # Find most common file type
-    file_types = [f['file_type'] for f in files]
-    most_common_type = max(set(file_types), key=file_types.count)
-    
-    # Find most common intent
-    intents = [f['change_intent'] for f in files]
-    most_common_intent = max(set(intents), key=intents.count)
-    
-    if most_common_type == 'docs':
-        return f"docs: Update documentation across {total_files} files"
-    elif most_common_type == 'test':
-        return f"test: Update test suite ({total_files} files)"
-    elif 'NEW FILE' in most_common_intent:
-        return f"feat({most_common_type}): Add {total_files} new files"
-    else:
-        return f"refactor({most_common_type}): {most_common_intent} across {total_files} files"
+# ── fallback ───────────────────────────────────────────────────────────────────
 
+def _fallback_message(file_chunks: list) -> str:
+    """Rule-based fallback when LLM fails entirely."""
+    n = len(file_chunks)
+    if n == 1:
+        fc = file_chunks[0]
+        name = fc['basename'].rsplit('.', 1)[0]
+        if fc['deletions'] == 0:
+            return f"feat({name}): add new file"
+        elif fc['additions'] == 0:
+            return f"chore({name}): remove file"
+        else:
+            return f"refactor({name}): update {fc['file_type']} logic"
+
+    types = [fc['file_type'] for fc in file_chunks]
+    dominant = max(set(types), key=types.count)
+    return f"refactor({dominant}): update {n} files"
+
+
+# ── user confirmation ──────────────────────────────────────────────────────────
+
+def _confirm_commit_message(generated_message: str) -> str | None:
+    """
+    Show the generated commit message and ask the user to:
+      [Y] Accept and commit
+      [E] Edit — type a custom message
+      [R] Regenerate — re-run the LLM pipeline
+      [C] Cancel
+
+    Returns the final message to commit, or None if cancelled.
+    Raises _RegenerateSignal if the user wants a fresh generation.
+    """
+    print("\n" + "─" * 60)
+    print("💬 COMMIT MESSAGE REVIEW")
+    print("─" * 60)
+    print(f"\n  {generated_message}\n")
+    print("─" * 60)
+    print("  [Y] Accept & commit")
+    print("  [E] Edit message")
+    print("  [R] Regenerate with AI")
+    print("  [C] Cancel")
+    print("─" * 60)
+
+    while True:
+        try:
+            choice = input("\n  Your choice (Y/E/R/C): ").strip().upper()
+        except (EOFError, KeyboardInterrupt):
+            print("\n  Cancelled.")
+            return None
+
+        if choice == 'Y':
+            return generated_message
+
+        elif choice == 'E':
+            print(f"\n  Current: {generated_message}")
+            try:
+                new_msg = input("  New message: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n  Cancelled.")
+                return None
+
+            if not new_msg:
+                print("  ⚠  Empty message — keeping original.")
+                return generated_message
+
+            # Confirm the edited message
+            print(f"\n  Updated: {new_msg}")
+            try:
+                confirm = input("  Commit with this message? (Y/N): ").strip().upper()
+            except (EOFError, KeyboardInterrupt):
+                return None
+
+            if confirm == 'Y':
+                return new_msg
+            else:
+                print("  Returning to review...")
+                continue
+
+        elif choice == 'R':
+            raise _RegenerateSignal()
+
+        elif choice == 'C':
+            print("\n  ❌ Commit cancelled.")
+            return None
+
+        else:
+            print("  ⚠  Invalid choice. Enter Y, E, R, or C.")
+
+
+class _RegenerateSignal(Exception):
+    """Raised when the user wants to regenerate the commit message."""
+    pass
+
+
+# ── orchestrator ───────────────────────────────────────────────────────────────
+
+def _generate_commit_message(git_diff_output: str) -> str:
+    """
+    Full pipeline:
+      1. Split diff by file
+      2. Parallel chunk agents summarise each file
+      3. Merge summaries
+      4. Final agent writes commit message
+      5. Fallback if LLM fails
+    """
+    file_chunks = _split_diff_by_file(git_diff_output)
+    if not file_chunks:
+        return "chore: minor changes"
+
+    total_adds = sum(f['additions'] for f in file_chunks)
+    total_dels = sum(f['deletions'] for f in file_chunks)
+    print(f"📊 {len(file_chunks)} file(s) | +{total_adds} -{total_dels} lines")
+
+    print("\n🤖 Step 1/3 — Running parallel chunk agents...")
+    summaries = asyncio.run(_run_chunk_agents(file_chunks))
+
+    for s in summaries:
+        print(f"   ✔ {s}")
+
+    print("\n🔗 Step 2/3 — Merging summaries...")
+    merged = _merge_summaries(summaries, file_chunks)
+
+    print("✍  Step 3/3 — Final commit agent generating message...")
+    message = _final_commit_agent(merged, len(file_chunks))
+
+    if not message:
+        print("⚠  LLM fallback triggered...")
+        message = _fallback_message(file_chunks)
+
+    return message
+
+
+# ── langchain tool ─────────────────────────────────────────────────────────────
 
 @tool
 def git_commit(message: str = "auto") -> dict:
-    """Create a commit with the specified message. If message is 'auto', generates a meaningful commit message based on git diff.
-    
+    """Create a git commit. If message is 'auto', uses parallel LLM agents to
+    generate a meaningful commit message and returns a review payload for the UI.
+
     Args:
-        message: The commit message to use. Use 'auto' to automatically generate a meaningful message based on changes.
-    
+        message: Commit message, or 'auto' to generate one automatically.
+
     Returns:
-        Dictionary with status and message about the commit operation.
+        Dict with 'status' and 'message'.
     """
     if message.lower() == "auto":
         try:
-            # Get staged changes first
-            diff_result = subprocess.run(
-                ['git', 'diff', '--cached'], 
-                capture_output=True, 
-                text=True,
-                encoding='utf-8',
-                errors='ignore'
+            # Prefer staged, fall back to unstaged
+            diff = subprocess.run(
+                ['git', 'diff', '--cached'],
+                capture_output=True, text=True, encoding='utf-8', errors='ignore'
             )
-            
-            # If no staged changes, check unstaged
-            if not diff_result.stdout.strip():
-                print("🔍 No staged changes, checking unstaged...")
-                diff_result = subprocess.run(
-                    ['git', 'diff'], 
-                    capture_output=True, 
-                    text=True,
-                    encoding='utf-8',
-                    errors='ignore'
+            if not diff.stdout.strip():
+                print("🔍 No staged changes — checking unstaged...")
+                diff = subprocess.run(
+                    ['git', 'diff'],
+                    capture_output=True, text=True, encoding='utf-8', errors='ignore'
                 )
-            
-            git_diff_output = diff_result.stdout.strip()
-            
-            if not git_diff_output:
+
+            raw_diff = diff.stdout.strip()
+            if not raw_diff:
                 return {
-                    "status": "error", 
-                    "message": "❌ No changes detected\n💡 Make changes or run 'git add <files>' first"
+                    "status":  "error",
+                    "message": "❌ No changes detected\n💡 Stage files with 'git add <files>' first",
                 }
-            
-            print(f"🔍 Analyzing {len(git_diff_output):,} characters of git diff...\n")
-            
-            # Parse diff with intelligent extraction
-            diff_summary = _parse_git_diff_summary(git_diff_output)
-            
-            print(f"📊 Detected changes in {diff_summary['total_files']} file(s):")
-            print(f"   Total: +{diff_summary['total_additions']} -{diff_summary['total_deletions']} lines\n")
-            
-            # Prioritize files
-            prioritized = _prioritize_files(diff_summary['files'])
-            print(f"🎯 Priority breakdown:")
-            print(f"   🔥 Critical (>100 lines): {len(prioritized['critical'])} files")
-            print(f"   📌 Important (20-100): {len(prioritized['important'])} files")
-            print(f"   📝 Moderate (5-20): {len(prioritized['moderate'])} files")
-            print(f"   ✨ Minor (<5): {len(prioritized['minor'])} files\n")
-            
-            # Create intelligent summary with token management
-            structured_context = _create_chunked_summary(diff_summary)
-            
-            print(f"📦 Context size: {len(structured_context):,} chars (limit: {MAX_TOTAL_CONTEXT:,})")
-            print(f"✅ Context fits within token limits!\n")
-            
-            # Show what LLM will see (first 400 chars)
-            print("📝 Summary preview for LLM:")
-            print("─" * 60)
-            preview = structured_context[:400] + "..." if len(structured_context) > 400 else structured_context
-            print(preview)
-            print("─" * 60)
-            print()
-            
-            # Generate commit message with LLM
-            print("🤖 Generating commit message with LLM...")
-            message = _generate_commit_with_llm(structured_context, diff_summary['total_files'])
-            
-            # Fallback if LLM fails or produces generic message
-            if not message:
-                print("⚠ LLM produced generic message, using intelligent fallback...")
-                message = _create_fallback_message(diff_summary)
-            
-            print(f"✅ Generated commit: {message}\n")
-                
+
+            print(f"🔍 Analysing {len(raw_diff):,} characters of git diff...\n")
+            file_chunks = _split_diff_by_file(raw_diff)
+            generated = _generate_commit_message(raw_diff)
+            print(f"\n✅ Generated for review: {generated}")
+            return _store_commit_review(raw_diff, file_chunks, generated)
+
         except Exception as e:
-            return {
-                "status": "error",
-                "message": f"❌ Git diff error: {str(e)}"
-            }
-    
-    # Execute commit
+            return {"status": "error", "message": f"❌ Error during diff analysis: {e}"}
+
+    # ── execute the commit ───────────────────────────────────────────────────
     result = subprocess.run(
-        ['git', 'commit', '-m', message], 
-        capture_output=True, 
-        text=True,
-        encoding='utf-8',
-        errors='ignore'
+        ['git', 'commit', '-m', message],
+        capture_output=True, text=True, encoding='utf-8', errors='ignore'
     )
-    
+
     if result.returncode == 0:
         return {"status": "success", "message": f"✅ Committed: {message}"}
-    
+
     error_msg = result.stderr.strip() or result.stdout.strip() or "Commit failed"
-    
-    solution = ""
+    hint = ""
     if "nothing to commit" in error_msg.lower():
-        solution = "\n💡 No changes to commit. Stage files with 'git add <files>' first"
+        hint = "\n💡 Stage files first: git add <files>"
     elif "please tell me who you are" in error_msg.lower():
-        solution = "\n💡 Configure git:\n   git config --global user.name \"Your Name\"\n   git config --global user.email \"email@example.com\""
-    
-    return {"status": "error", "message": f"❌ {error_msg}{solution}"}
+        hint = "\n💡 Run: git config --global user.name/email"
+
+    return {"status": "error", "message": f"❌ {error_msg}{hint}"}

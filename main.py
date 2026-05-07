@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import hashlib
 import os
 import secrets
@@ -17,6 +18,12 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel
 
 from agent import AIGitAgent
+from tools.commit_tool import (
+    COMMIT_REVIEW_RESPONSE_PREFIX,
+    cancel_commit_review,
+    finalize_commit_review,
+    regenerate_commit_review,
+)
 
 
 load_dotenv()
@@ -102,6 +109,7 @@ class ChatResponse(BaseModel):
     response: str
     session_id: str
     session_title: str
+    ui_payload: dict[str, Any] | None = None
 
 
 class ChatMessageItem(BaseModel):
@@ -114,6 +122,18 @@ class ChatHistoryResponse(BaseModel):
     session_id: str
     title: str
     messages: list[ChatMessageItem]
+
+
+class CommitReviewActionRequest(BaseModel):
+    review_id: str
+    message: str | None = None
+
+
+class CommitReviewActionResponse(BaseModel):
+    status: str
+    message: str
+    review_id: str | None = None
+    generated_message: str | None = None
 
 
 def _now() -> datetime:
@@ -291,6 +311,25 @@ async def _append_chat_messages(session_document: dict[str, Any], user_message: 
     )
 
 
+def _extract_commit_review(response_text: str) -> tuple[str, dict[str, Any] | None]:
+    if not response_text.startswith(COMMIT_REVIEW_RESPONSE_PREFIX):
+        return response_text, None
+
+    payload_text = response_text[len(COMMIT_REVIEW_RESPONSE_PREFIX):]
+    try:
+        payload = json.loads(payload_text)
+    except json.JSONDecodeError:
+        return "Commit message generated. Review the suggestion below.", None
+
+    generated_message = payload.get("generated_message")
+    if isinstance(generated_message, str) and generated_message.strip():
+        response_message = f"Commit message generated: {generated_message}"
+    else:
+        response_message = "Commit message generated. Review the suggestion below."
+
+    return response_message, payload
+
+
 @app.on_event("startup")
 async def startup_event() -> None:
     global mongo_client, users_collection, sessions_collection
@@ -437,10 +476,47 @@ async def chat(request: ChatRequest, authorization: str | None = Header(default=
 
     history = [{"role": entry["role"], "content": entry["content"]} for entry in session_document.get("messages", [])]
     response_text = agent.process_message(message, history)
-    await _append_chat_messages(session_document, message, response_text)
+    ui_response_text, ui_payload = _extract_commit_review(response_text)
+    await _append_chat_messages(session_document, message, ui_response_text)
 
     return ChatResponse(
-        response=response_text,
+        response=ui_response_text,
         session_id=str(session_document["_id"]),
         session_title=session_document.get("title") or "New chat",
+        ui_payload=ui_payload,
+    )
+
+
+@app.post("/git/commit/review/regenerate", response_model=CommitReviewActionResponse)
+async def regenerate_commit_review_action(request: CommitReviewActionRequest, authorization: str | None = Header(default=None)) -> CommitReviewActionResponse:
+    await _get_current_user(authorization)
+    result = regenerate_commit_review(request.review_id)
+    return CommitReviewActionResponse(
+        status=result.get("status", "error"),
+        message=result.get("message", "Unknown commit review response"),
+        review_id=result.get("review_id"),
+        generated_message=result.get("generated_message"),
+    )
+
+
+@app.post("/git/commit/review/accept", response_model=CommitReviewActionResponse)
+async def accept_commit_review_action(request: CommitReviewActionRequest, authorization: str | None = Header(default=None)) -> CommitReviewActionResponse:
+    await _get_current_user(authorization)
+    result = finalize_commit_review(request.review_id, request.message)
+    return CommitReviewActionResponse(
+        status=result.get("status", "error"),
+        message=result.get("message", "Unknown commit review response"),
+        review_id=result.get("review_id"),
+        generated_message=result.get("generated_message"),
+    )
+
+
+@app.post("/git/commit/review/cancel", response_model=CommitReviewActionResponse)
+async def cancel_commit_review_action(request: CommitReviewActionRequest, authorization: str | None = Header(default=None)) -> CommitReviewActionResponse:
+    await _get_current_user(authorization)
+    result = cancel_commit_review(request.review_id)
+    return CommitReviewActionResponse(
+        status=result.get("status", "cancelled"),
+        message=result.get("message", "Commit review cancelled."),
+        review_id=result.get("review_id"),
     )
