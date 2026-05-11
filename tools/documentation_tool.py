@@ -522,7 +522,19 @@ def generate_version_documentation() -> dict:
 
         # ── step 2: parallel chunk agents ──
         print("🤖 Step 1/3 — Running parallel chunk agents (one per file)...")
-        summaries = asyncio.run(_run_chunk_agents(file_chunks))
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop and loop.is_running():
+            # Already inside an event loop (FastAPI/uvicorn) — use a thread executor
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                future = pool.submit(asyncio.run, _run_chunk_agents(file_chunks))
+                summaries = future.result()
+        else:
+            summaries = asyncio.run(_run_chunk_agents(file_chunks))
 
         print("\n   Chunk agent results:")
         for s in summaries:
