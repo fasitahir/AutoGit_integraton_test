@@ -25,18 +25,16 @@ class AIGitAgent:
         self.api_key = groq_api_key
         self.tools = self._load_tools()
         self.tools_dict = {tool.name: tool for tool in self.tools}
-        
-        # Create LLM with tools bound
+
         base_llm = ChatGroq(
             model="llama-3.3-70b-versatile",
             api_key=groq_api_key,
             temperature=0.1,
             max_tokens=800
         )
-        
-        # Bind tools using Groq's native tool calling
+
         self.llm = base_llm.bind_tools(self.tools)
-        
+
     def _load_tools(self) -> list:
         """Load all available LangChain tools"""
         return [
@@ -56,7 +54,7 @@ class AIGitAgent:
             validate_git_repository,
             git_reinitialize
         ]
-    
+
     def _get_system_message(self) -> str:
         """Get system prompt"""
         return """You are a friendly and helpful Git automation assistant.
@@ -88,33 +86,44 @@ WHEN TO USE TOOLS:
 
 1. Repository Status:
    • "check status" / "status" / "what changed" → use git_status
-   
+
 2. Branch Info:
    • "what branch" / "current branch" → use get_branch_info
-   
+
 3. Configuration:
    • "diagnose" / "check config" → use diagnose_git_config
    • "get remote" / "remote url" → use get_remote_url
-   
-4. Commit ONLY:
-   • "commit" / "save changes" / "commit with message X" → 
+
+4. Commit:
+   • "commit" / "save changes" / "commit with message X" →
      a) Call git_add to stage files
-     b) Call git_commit with the message
-     c) Report actual results
+     b) Generate a clear, descriptive commit message based on the staged changes
+     c) ALWAYS display the commit message to the user like this:
+        "📝 Commit message: <your message here>"
+        "✅ Committing automatically..."
+     d) Call git_commit with the message — ALWAYS proceed, do NOT wait for user confirmation
+     e) Report actual results
      DO NOT PUSH unless explicitly asked!
-   
+
 5. Push Code:
    • "push" / "push my code" / "upload to github" → You MUST do ALL these steps IN ORDER:
      a) Call validate_git_repository FIRST (CRITICAL - detects wrong repo configuration)
      b) If validation fails or shows parent repo, stop and inform user
      c) If user wants to reinitialize, call git_reinitialize
      d) Check git_status
-     e) Call git_add to stage changes
-     f) Call generate_version_documentation to create detailed PDF documentation
-     g) Call git_commit with a commit message
-     h) Call git_push
-     i) Report the actual results from each step
-   
+     e) Call get_branch_info to determine current branch
+     f) If NOT on 'main':
+        - Call git_branch_rename to rename the current branch to 'main'
+        - Report that branch was renamed to main
+     g) Call git_add to stage changes
+     h) Call generate_version_documentation to create detailed PDF documentation
+     i) Generate and DISPLAY the commit message:
+        "📝 Commit message: <your message here>"
+        "✅ Committing and pushing automatically..."
+     j) Call git_commit with the message
+     k) Call git_push — ALWAYS push to 'main' branch
+     l) Report the actual results from each step
+
 6. Initialize/Reinitialize:
    • "init" / "create repo" → use git_init
    • "reinitialize" / "reinit" / "fresh start" → use git_reinitialize
@@ -133,7 +142,7 @@ WHEN TO USE TOOLS:
      c) Report results and next steps
    • "check conflicts" / "show conflicts" → use get_merge_conflict_info
    • For manual strategy: resolve_merge_conflicts(strategy='ours'|'theirs'|'both')
-   
+
 WHEN NOT TO USE TOOLS:
 • Greetings: "hi", "hello", "hey" → Just greet back warmly
 • Questions: "how are you", "what can you do" → Explain your capabilities
@@ -161,14 +170,15 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
 
         try:
             history = conversation_history or []
-            # Add system message and user message
+
+            # Build messages: system + conversation history + new user message
             messages = [
                 {"role": "system", "content": self._get_system_message()},
                 *history,
                 HumanMessage(content=user_command)
             ]
 
-            max_iterations = 8
+            max_iterations = 10
             iteration = 0
             tool_call_tracker = {}
 
@@ -179,7 +189,7 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
                 response = self.llm.invoke(messages)
                 messages.append(response)
 
-                # Check if there are tool calls
+                # No tool calls → final text response
                 if not response.tool_calls:
                     if response.content:
                         final_response = response.content
@@ -187,12 +197,12 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
                             print(f"\n{response.content}\n")
                     break
 
-                # Execute all tool calls
+                # Execute all tool calls in this round
                 for tool_call in response.tool_calls:
                     tool_name = tool_call["name"]
                     tool_args = tool_call.get("args", {})
 
-                    # Prevent duplicate calls to generate_version_documentation
+                    # Deduplicate generate_version_documentation
                     if tool_name == "generate_version_documentation":
                         if tool_name in tool_call_tracker:
                             tool_message = ToolMessage(
@@ -204,32 +214,31 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
                         tool_call_tracker[tool_name] = True
 
                     if verbose:
-                        print(f"Calling: {tool_name}")
+                        print(f"Calling: {tool_name}({tool_args})")
 
                     if tool_name in self.tools_dict:
-                        # Execute the tool
                         result = self.tools_dict[tool_name].invoke(tool_args)
 
+                        # Capture PDF path if returned
                         if isinstance(result, dict):
                             pdf_path = result.get("pdf_path") or pdf_path
 
                         if verbose:
                             if isinstance(result, dict):
                                 msg = result.get("message", result.get("output", str(result)))
-                                print(f"{msg}\n")
+                                print(f"  → {msg}\n")
                             else:
-                                print(f"{result}\n")
+                                print(f"  → {result}\n")
 
-                        # Add tool response to messages
                         tool_message = ToolMessage(
                             content=str(result),
                             tool_call_id=tool_call["id"]
                         )
                         messages.append(tool_message)
                     else:
-                        error_msg = f"Tool {tool_name} not found"
+                        error_msg = f"Tool '{tool_name}' not found in available tools."
                         if verbose:
-                            print(f"{error_msg}\n")
+                            print(f"  ⚠ {error_msg}\n")
                         tool_message = ToolMessage(
                             content=error_msg,
                             tool_call_id=tool_call["id"]
@@ -244,8 +253,9 @@ CRITICAL: Base your response ONLY on actual tool outputs. If you don't call a to
         if verbose:
             print("Done.\n")
 
-        if pdf_path and pdf_path not in final_response:
-            suffix = f"\n\nPDF generated at: {pdf_path}"
+        # Append PDF path to response if generated
+        if pdf_path and pdf_path not in (final_response or ""):
+            suffix = f"\n\n📄 PDF generated at: {pdf_path}"
             final_response = (final_response or "Documentation generated.") + suffix
 
         return final_response or "No response generated."

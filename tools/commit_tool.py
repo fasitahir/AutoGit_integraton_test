@@ -341,10 +341,21 @@ def _generate_commit_message(git_diff_output: str) -> str:
     print(f"📊 {len(file_chunks)} file(s) | +{total_adds} -{total_dels} lines")
 
     print("\n🤖 Step 1/3 — Running parallel chunk agents...")
-    summaries = asyncio.run(_run_chunk_agents(file_chunks))
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
 
-    for s in summaries:
-        print(f"   ✔ {s}")
+    if loop and loop.is_running():
+        # Already inside an event loop (FastAPI/uvicorn) — use a thread executor
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            future = pool.submit(asyncio.run, _run_chunk_agents(file_chunks))
+            summaries = future.result()
+    else:
+        summaries = asyncio.run(_run_chunk_agents(file_chunks))
+        for s in summaries:
+            print(f"   ✔ {s}")
 
     print("\n🔗 Step 2/3 — Merging summaries...")
     merged = _merge_summaries(summaries, file_chunks)

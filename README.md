@@ -1,1 +1,0 @@
-# AutoGit - AI-Powered Git Automation Agent
