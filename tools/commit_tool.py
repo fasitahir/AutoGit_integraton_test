@@ -246,81 +246,6 @@ def _fallback_message(file_chunks: list) -> str:
     return f"refactor({dominant}): update {n} files"
 
 
-# ── user confirmation ──────────────────────────────────────────────────────────
-
-def _confirm_commit_message(generated_message: str) -> str | None:
-    """
-    Show the generated commit message and ask the user to:
-      [Y] Accept and commit
-      [E] Edit — type a custom message
-      [R] Regenerate — re-run the LLM pipeline
-      [C] Cancel
-
-    Returns the final message to commit, or None if cancelled.
-    Raises _RegenerateSignal if the user wants a fresh generation.
-    """
-    print("\n" + "─" * 60)
-    print("💬 COMMIT MESSAGE REVIEW")
-    print("─" * 60)
-    print(f"\n  {generated_message}\n")
-    print("─" * 60)
-    print("  [Y] Accept & commit")
-    print("  [E] Edit message")
-    print("  [R] Regenerate with AI")
-    print("  [C] Cancel")
-    print("─" * 60)
-
-    while True:
-        try:
-            choice = input("\n  Your choice (Y/E/R/C): ").strip().upper()
-        except (EOFError, KeyboardInterrupt):
-            print("\n  Cancelled.")
-            return None
-
-        if choice == 'Y':
-            return generated_message
-
-        elif choice == 'E':
-            print(f"\n  Current: {generated_message}")
-            try:
-                new_msg = input("  New message: ").strip()
-            except (EOFError, KeyboardInterrupt):
-                print("\n  Cancelled.")
-                return None
-
-            if not new_msg:
-                print("  ⚠  Empty message — keeping original.")
-                return generated_message
-
-            # Confirm the edited message
-            print(f"\n  Updated: {new_msg}")
-            try:
-                confirm = input("  Commit with this message? (Y/N): ").strip().upper()
-            except (EOFError, KeyboardInterrupt):
-                return None
-
-            if confirm == 'Y':
-                return new_msg
-            else:
-                print("  Returning to review...")
-                continue
-
-        elif choice == 'R':
-            raise _RegenerateSignal()
-
-        elif choice == 'C':
-            print("\n  ❌ Commit cancelled.")
-            return None
-
-        else:
-            print("  ⚠  Invalid choice. Enter Y, E, R, or C.")
-
-
-class _RegenerateSignal(Exception):
-    """Raised when the user wants to regenerate the commit message."""
-    pass
-
-
 # ── orchestrator ───────────────────────────────────────────────────────────────
 
 def _generate_commit_message(git_diff_output: str) -> str:
@@ -375,8 +300,7 @@ def _generate_commit_message(git_diff_output: str) -> str:
 @tool
 def git_commit(message: str = "auto") -> dict:
     """Create a git commit. If message is 'auto', uses parallel LLM agents to
-    generate a meaningful commit message, then asks the user to confirm, edit,
-    regenerate, or cancel before actually committing.
+    generate a meaningful commit message automatically and commits immediately.
 
     Args:
         message: Commit message, or 'auto' to generate one automatically.
@@ -407,25 +331,9 @@ def git_commit(message: str = "auto") -> dict:
 
             print(f"🔍 Analysing {len(raw_diff):,} characters of git diff...\n")
 
-            # ── generation + confirmation loop ──────────────────────────────
-            # Allows user to regenerate as many times as they want
-            while True:
-                generated = _generate_commit_message(raw_diff)
-                print(f"\n✅ Generated: {generated}")
-
-                try:
-                    message = _confirm_commit_message(generated)
-                except _RegenerateSignal:
-                    print("\n🔄 Regenerating commit message...\n")
-                    continue  # re-run the whole generation pipeline
-
-                # User cancelled
-                if message is None:
-                    return {"status": "cancelled", "message": "🚫 Commit cancelled by user."}
-
-                # User accepted or edited — break out of the loop
-                break
-
+            generated = _generate_commit_message(raw_diff)
+            print(f"\n✅ Generated: {generated}")
+            message = generated
         except Exception as e:
             return {"status": "error", "message": f"❌ Error during diff analysis: {e}"}
 
